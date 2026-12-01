@@ -1,0 +1,209 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7d1bd6b..67a486e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -12,6 +12,12 @@ endif()
+ # Project start
+ project(VitaShell)
+ include("${VITASDK}/share/vita.cmake" REQUIRED)
++
++# VitaWorks debug option: per-phase install timing to ux0:data/VitaShell/perf.log
++option(PERF_LOG "Log install phase timings" OFF)
++if(PERF_LOG)
++  add_definitions(-DVITASHELL_PERF_LOG)
++endif()
+ set(VITA_APP_NAME "VitaShell")
+ set(VITA_TITLEID  "VITASHELL")
+ set(VITA_VERSION  "02.02")
+diff --git a/archive.c b/archive.c
+index 92c62c7..f883c4e 100644
+--- a/archive.c
++++ b/archive.c
+@@ -23,6 +23,7 @@
+ #include "file.h"
+ #include "utils.h"
+ #include "elf.h"
++#include "perf_log.h"
+ 
+ static int is_psarc = 0;
+ static char archive_file[MAX_PATH_LENGTH];
+@@ -912,6 +913,7 @@ static int writer_thread(SceSize args, void *argp) {
+     sceIoClose(fd);
+   free(path);
+ 
++  PERF_WRITER_STATS();
+   return sceKernelExitDeleteThread(0);
+ }
+ 
+@@ -965,7 +967,7 @@ static AsyncWriter *writerStart() {
+ 
+   if (ok) {
+     w->thid = sceKernelCreateThread("archive_writer", (SceKernelThreadEntry)writer_thread,
+-                                    0x10000100, 0x10000, 0, 0, NULL);
++                                    0x10000100, 0x10000, 0, PERF_WRITER_AFFINITY(), NULL);
+     ok = w->thid >= 0 && sceKernelStartThread(w->thid, sizeof(AsyncWriter *), &w) >= 0;
+     if (!ok && w->thid >= 0)
+       sceKernelDeleteThread(w->thid);
+@@ -1041,6 +1043,8 @@ static int extractPendingNodes(int pending, FileProcessParam *param) {
+   if (!archive)
+     return 1; // Leave everything to the per-file fallback
+ 
++  PERF_PRODUCER_BEGIN();
++
+   // Prefer the writer thread; fall back to synchronous writes if it can't be set up
+   AsyncWriter *writer = writerStart();
+   void *buf = NULL;
+@@ -1091,6 +1095,7 @@ static int extractPendingNodes(int pending, FileProcessParam *param) {
+   free(buf);
+   archive_read_free(archive);
+ 
++  PERF_PRODUCER_END();
+   return ret;
+ }
+ 
+diff --git a/package_installer.c b/package_installer.c
+index d18a4c6..dc54960 100644
+--- a/package_installer.c
++++ b/package_installer.c
+@@ -26,6 +26,7 @@
+ #include "utils.h"
+ #include "sfo.h"
+ #include "sha1.h"
++#include "perf_log.h"
+ 
+ INCLUDE_EXTERN_RESOURCE(head_bin);
+ 
+@@ -294,16 +295,20 @@ int makeHeadBin() {
+ 
+ int installPackage(const char *file) {
+   int res;
++  PERF_T0(t);
++  PERF_T0(t_all);
+ 
+   // Recursively clean up pkg directory
+   removePath(PACKAGE_DIR, NULL);
+ 
++  PERF_LAP(t, "cleanup", file);
+   // Open archive
+   archiveClearPassword();
+   res = archiveOpen(file);
+   if (res < 0)
+     return res;
+ 
++  PERF_LAP(t, "archiveOpen", file);
+   // Src path
+   char src_path[MAX_PATH_LENGTH];
+   strcpy(src_path, file);
+@@ -314,6 +319,7 @@ int installPackage(const char *file) {
+   if (res < 0)
+     return res;
+ 
++  PERF_LAP(t, "extract", file);
+   // Close archive
+   res = archiveClose();
+   if (res < 0)
+@@ -324,11 +330,14 @@ int installPackage(const char *file) {
+   if (res < 0)
+     return res;
+ 
++  PERF_LAP(t, "headBin", file);
+   // Promote app
+   res = promoteApp(PACKAGE_DIR);
+   if (res < 0)
+     return res;
+ 
++  PERF_LAP(t, "promote", file);
++  PERF_LAP(t_all, "TOTAL(PROM)", file);
+   return 0;
+ }
+ 
+@@ -486,7 +495,9 @@ int install_thread(SceSize args_size, InstallArguments *args) {
+     param.SetProgress = SetProgress;
+     param.cancelHandler = cancelHandler;
+ 
++    PERF_T0(t_ex);
+     res = extractArchivePath(src_path, PACKAGE_DIR "/", &param);
++    PERF_LAP(t_ex, "ui-extract", args->file);
+     if (res <= 0) {
+       closeWaitDialog();
+       setDialogStep(DIALOG_STEP_CANCELED);
+@@ -514,7 +525,9 @@ int install_thread(SceSize args_size, InstallArguments *args) {
+   }
+ 
+   // Promote app
++  PERF_T0(t_pr);
+   res = promoteApp(PACKAGE_DIR);
++  PERF_LAP(t_pr, "ui-promote", args->file);
+   if (res < 0) {
+     closeWaitDialog();
+     errorDialog(res);
+diff --git a/perf_log.h b/perf_log.h
+new file mode 100644
+index 0000000..526b114
+--- /dev/null
++++ b/perf_log.h
+@@ -0,0 +1,64 @@
++/* Debug-only install timing (VitaWorks). Enabled with cmake -DPERF_LOG=ON.
++ * Appends one line per phase to ux0:data/VitaShell/perf.log. */
++#ifndef __PERF_LOG_H__
++#define __PERF_LOG_H__
++#ifdef VITASHELL_PERF_LOG
++#include <psp2/kernel/processmgr.h>
++#include <psp2/io/fcntl.h>
++#include <stdio.h>
++#include <stdarg.h>
++static inline void perfLog(const char *fmt, ...) {
++  char buf[512];
++  va_list ap; va_start(ap, fmt); int n = vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
++  sceIoMkdir("ux0:data/VitaShell", 0777);
++  SceUID fd = sceIoOpen("ux0:data/VitaShell/perf.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
++  if (fd >= 0) { sceIoWrite(fd, buf, n > (int)sizeof(buf) - 1 ? (int)sizeof(buf) - 1 : n); sceIoClose(fd); }
++}
++#define PERF_T0(v) SceUInt64 v = sceKernelGetProcessTimeWide()
++#define PERF_LAP(v, what, file) do { SceUInt64 _n = sceKernelGetProcessTimeWide(); \
++  perfLog("%s %-14s %8llu ms\n", (file), (what), (_n - (v)) / 1000); (v) = _n; } while (0)
++
++/* Thread placement experiments: hex CPU masks read from files (missing file = 0 = default).
++ * e.g. put "20000" in ux0:data/VitaShell/writer_affinity.txt  (SCE_KERNEL_CPU_MASK_USER_1) */
++#include <psp2/kernel/threadmgr.h>
++#include <stdlib.h>
++#include <string.h>
++static inline int perfReadMask(const char *path) {
++  char buf[16] = {0};
++  SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
++  if (fd < 0) return 0;
++  sceIoRead(fd, buf, sizeof(buf) - 1);
++  sceIoClose(fd);
++  return (int)strtol(buf, NULL, 16);
++}
++static inline SceUInt64 perfThreadRunUs(int *core, int *mask) {
++  SceKernelThreadInfo info;
++  memset(&info, 0, sizeof(info));
++  info.size = sizeof(info);
++  sceKernelGetThreadInfo(sceKernelGetThreadId(), &info);
++  if (core) *core = info.lastExecutedCpuId;
++  if (mask) *mask = info.currentCpuAffinityMask;
++  return info.runClocks;
++}
++#define PERF_WRITER_AFFINITY() perfReadMask("ux0:data/VitaShell/writer_affinity.txt")
++/* Producer = the thread running extractPendingNodes (install thread / FTP client thread) */
++#define PERF_PRODUCER_BEGIN() \
++  int _perf_old_mask = sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId()); \
++  int _perf_mask = perfReadMask("ux0:data/VitaShell/producer_affinity.txt"); \
++  if (_perf_mask) { sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), _perf_mask); sceKernelDelayThread(1000); } \
++  SceUInt64 _perf_wall0 = sceKernelGetProcessTimeWide(), _perf_cpu0 = perfThreadRunUs(NULL, NULL)
++#define PERF_PRODUCER_END() do { int _c, _m; SceUInt64 _cpu = perfThreadRunUs(&_c, &_m) - _perf_cpu0; \
++  perfLog("  producer cpu %6llu ms of %6llu ms wall, last core %d, mask 0x%05x\n", _cpu / 1000, \
++          (sceKernelGetProcessTimeWide() - _perf_wall0) / 1000, _c, _m); \
++  if (_perf_mask) sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), _perf_old_mask); } while (0)
++#define PERF_WRITER_STATS() do { int _c, _m; SceUInt64 _cpu = perfThreadRunUs(&_c, &_m); \
++  perfLog("  writer   cpu %6llu ms, last core %d, mask 0x%05x\n", _cpu / 1000, _c, _m); } while (0)
++#else
++#define PERF_T0(v)
++#define PERF_LAP(v, what, file)
++#define PERF_WRITER_AFFINITY() 0
++#define PERF_PRODUCER_BEGIN()
++#define PERF_PRODUCER_END()
++#define PERF_WRITER_STATS()
++#endif
++#endif

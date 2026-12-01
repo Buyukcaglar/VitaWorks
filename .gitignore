@@ -1,0 +1,24 @@
+# Separate repositories, checked out as sibling folders
+/VitaShell/
+/vwagent/
+/vwmkdir/
+/upstream/
+
+# Never in any repository: the console's save-data backup
+/backup/
+
+# Build outputs and scratch copies
+/out/
+/scratch_v2/
+bench/build/
+build/
+__pycache__/
+*.pyc
+*.skprx
+*.suprx
+*.velf
+*.self
+
+# Raw device results (Sony module dumps, screenshots, logs): private dev branch only
+/device/results/
+/tools/q.sh
